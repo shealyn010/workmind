@@ -10,7 +10,8 @@
 |------|------|
 | 工单总量 | 210万条 |
 | 最大并发测试 | 500线程, MySQL接近3000TPS天花板 |
-| 索引优化 | 深分页 13.3s→0.16s (99%↓) |
+| 索引优化 | 五维度筛选全毫秒级(最慢13s→0.02s) |
+| 状态筛选 | 8.4s→0.022s (380x,最左前缀) |
 | MQ削峰 | API不阻塞,连接池压力降97% |
 | 秒杀测试 | 50人×3次抢10张券, 10成功/140失败/0超卖 |
 | 退库防重 | 20线程同时退, 1成功/19拒绝, 库存不超加 |
@@ -133,7 +134,18 @@ SELECT * FROM work_order WHERE user_id=5 ORDER BY order_time LIMIT 30;
 
 **COUNT缓存**: ConcurrentHashMap + synchronized 防竞态, 60秒刷新。
 
-### 4.3 报表物化视图 (15s → 0.01s)
+### 4.3 组合筛选索引优化
+
+| 筛选条件 | 优化前 | 优化后 | 索引 |
+|---------|--------|--------|------|
+| 类型+状态 | 13s | 0.013s | idx_user_type_status_time(user_id,service_type,status,order_time) |
+| 仅状态 | 8.4s | 0.022s | idx_user_status_time(user_id,status,order_time) |
+| 仅类型 | 13s | 0.16s | idx_user_time2(user_id,order_time) |
+
+**面试讲法**:
+"状态筛选最初 8.4 秒——因为复合索引(user_id,service_type,status,order_time)在缺少 service_type 条件时只能用到 user_id 前缀。加了(user_id,status,order_time)索引后降到 22ms，380 倍提升。关键是要理解 MySQL 最左前缀匹配原则——复合索引的列顺序必须匹配查询条件的前缀。"
+
+### 4.4 报表物化视图 (15s → 0.01s)
 
 ```sql
 -- 之前: 每次实时GROUP BY 210万行 → 15秒
