@@ -3,7 +3,6 @@ package com.fininsight.transaction.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -12,7 +11,7 @@ import java.util.*;
 @Slf4j
 @Service
 public class SqlAgentService {
-    private final JdbcTemplate jdbc;
+    private final ReadOnlySqlExecutor sqlExecutor;
     private final WebClient webClient;
     private final ObjectMapper om = new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -28,8 +27,8 @@ public class SqlAgentService {
               order_time覆盖2024-01~2026-05
               profit_rate是百分比值, profit=total_revenue-total_cost""";
 
-    public SqlAgentService(JdbcTemplate jdbc, WebClient webClient) {
-        this.jdbc = jdbc;
+    public SqlAgentService(ReadOnlySqlExecutor sqlExecutor, WebClient webClient) {
+        this.sqlExecutor = sqlExecutor;
         this.webClient = webClient;
     }
 
@@ -58,9 +57,13 @@ public class SqlAgentService {
             log.info("[SQL-Agent] 生成SQL: {}", sql.substring(0, Math.min(200, sql.length())));
 
             // 2. 执行查询（失败自动修复重试1次）
+            // 安全检查 + 限定当前用户 + 只读事务/只读账号 + 超时/行数上限，见 SqlGuard 和 ReadOnlySqlExecutor；
+            // 被安全检查拦截的 SQL 不重试，直接告诉用户
             List<Map<String, Object>> results;
             try {
-                results = jdbc.queryForList(sql);
+                results = sqlExecutor.run(userId, sql);
+            } catch (SqlGuard.Rejected blocked) {
+                return blocked(sql, blocked);
             } catch (Exception sqlEx) {
                 log.warn("[SQL-Agent] SQL执行失败, 让LLM修复: {}", sqlEx.getMessage());
                 String fixPrompt = String.format("SQL报错: %s\n请修复以下SQL(只返回修复后的SQL):\n%s",
@@ -72,7 +75,11 @@ public class SqlAgentService {
                 List<Map<String,Object>> fixChoices = (List<Map<String,Object>>) fixResp.get("choices");
                 sql = ((String)((Map)fixChoices.get(0).get("message")).get("content"))
                     .replaceAll("```sql\\s*","").replaceAll("```","").trim();
-                results = jdbc.queryForList(sql);
+                try {
+                    results = sqlExecutor.run(userId, sql);
+                } catch (SqlGuard.Rejected blocked) {
+                    return blocked(sql, blocked);
+                }
             }
 
             // 3. 让LLM解读结果
@@ -107,5 +114,17 @@ public class SqlAgentService {
             fallback.put("dataContext", "SQL生成或执行出错");
             return fallback;
         }
+    }
+
+    /** AI 生成的 SQL 被安全检查拦截：不执行，返回原因（R 仍是 200，与其他失败一致；blocked=true 供调用方识别）。 */
+    private Map<String, Object> blocked(String sql, SqlGuard.Rejected e) {
+        log.warn("[SQL-Agent] 拦截AI生成的SQL: {} | {}", e.getMessage(), SqlGuard.brief(sql));
+        Map<String, Object> result = new HashMap<>();
+        result.put("reply", "AI 生成的 SQL 未通过安全检查，已拒绝执行：" + e.getMessage());
+        result.put("role", "assistant");
+        result.put("dataContext", "SQL被安全检查拦截");
+        result.put("sql", sql);
+        result.put("blocked", true);
+        return result;
     }
 }

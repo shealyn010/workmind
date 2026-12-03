@@ -17,7 +17,7 @@
 | `work_order_set_status(order_id, status)` | 写 | ask | 改工单状态；非法流转由后端状态机拒绝，错误原样返回 |
 | `work_order_create(customer, total_revenue, ...)` | 写 | ask | 新建工单，初始 `pending`，成本/利润由后端计算；`order_time` 默认现在 |
 | `work_order_ai_tag(order_id)` | 写 | ask | 按利润率打标签写回 `ai_category`（规则计算，不消耗 token） |
-| `ai_ask(question, context?)` | 可能写 | ask | AI 路由问答：知识类查知识库，数据类由大模型写 SQL 查库再解读（**消耗 token**） |
+| `ai_ask(question, context?)` | 读 | ask | AI 路由问答：知识类查知识库，数据类由大模型写 SQL、经后端安全检查后只读查库再解读（**消耗 token**） |
 | `ai_chat(message)` | 读 | ask | 助手“小福”基于工单汇总回答（只读数据库，**消耗 token**） |
 
 - 服务类型：`安装` `维修` `巡检` `保养` `定制`
@@ -31,8 +31,34 @@
 - 没有 key 时，`ai_ask` 返回“WorkMind 的 AI 功能没配置 key（或 key 无效）”，`ai_chat` 返回“对话失败…最常见的是没配置 key”
   （后端把原因吞掉了，所以只能这样提示）。
 - 设 `WORKMIND_AI=off` 时这两个工具不注册，助手根本看不到。`work_order_ai_tag` 是规则计算、不调用大模型，始终可用。
-- `ai_ask` 标为“可能写”：后端把大模型生成的 SQL 用应用的数据库账号直接执行，只在提示词里要求 SELECT 和 `user_id` 过滤，
-  代码里没有强制只读（MySQL 驱动会拒绝以 INSERT/UPDATE/DELETE 等开头的语句，但这不是严格保证）。
+- 被后端安全检查拦下的 SQL 不会执行，`ai_ask` 返回“AI 生成的 SQL 未通过安全检查，已拒绝执行：原因（SQL：…）”。
+
+### AI 生成 SQL 的安全措施（后端，`SqlGuard` + `ReadOnlySqlExecutor`）
+
+`ai_ask` 的数据类问题由大模型写 SQL，后端执行前后有四层：
+
+1. **语句检查**（JSqlParser，解析失败一律拒绝）：只允许一条普通 SELECT（可带非递归 CTE）；拒绝写语句/DDL/多语句、
+   `WITH … DELETE/UPDATE`、`SELECT … INTO`（OUTFILE/DUMPFILE/变量）、`FOR UPDATE`/`LOCK IN SHARE MODE`、
+   `/*! */` 可执行注释、`SLEEP`/`BENCHMARK`/`LOAD_FILE`/锁函数、变量；只能读 `work_order`，带库名的表、`user` 等其他表都拒绝。
+2. **限定当前用户**：在 SQL 最前面加 `WITH work_order AS (SELECT * FROM 库.work_order WHERE user_id = 当前用户)`，
+   语句里所有 `work_order` 都落到这个 CTE 上（带库名的引用在第 1 层已拒绝），看不到别人的工单。
+3. **数据库只读**：在 `START TRANSACTION READ ONLY` 里执行、最后回滚，MySQL 自己拒绝任何写表（真实 MySQL 测试过：
+   一个“看起来是 SELECT、实际会写表”的存储函数调用被 MySQL 以 READ ONLY 拒绝）。
+4. **资源上限**：查询超时 10 秒、最多返回 200 行（`fininsight.ai.db.query-timeout-seconds` / `max-rows`）。
+
+**可选：专用只读账号**（推荐）。在虚拟机上运行一次：
+
+```bash
+~/projects/finance-java/scripts/create-ai-readonly-user.sh
+```
+
+脚本会问 MySQL 管理员密码和新账号 `workmind_ai` 的密码（各不回显，新密码输两次），只授予 `work_order` 的 SELECT
+（不含存密码哈希的 `user` 表，也没有 FILE/PROCESS/SUPER 等任何其他权限，最多 5 个连接），把密码写进
+`~/.config/workmind/ai-db.env`（权限 600）。之后在启动后端的命令前加一行 `set -a; . ~/.config/workmind/ai-db.env; set +a`
+（例如加在 `~/start-finance.sh` 的 `nohup mvn spring-boot:run` 之前），重启后端；日志出现
+`[AI-SQL] AI 生成的 SQL 使用专用只读账号 workmind_ai` 即生效。可重复运行（会问是否重置密码，并重新授权）。
+不配置时后端照常启动，AI 的 SQL 走主数据源 + 上面四层。专用账号再多挡一层：即使前面都失效，这个账号也写不了、
+读不到 `work_order` 以外的表。
 
 ### 数据规模（210 万条工单）
 

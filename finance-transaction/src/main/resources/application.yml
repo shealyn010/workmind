@@ -23,6 +23,12 @@ fininsight:
     base-url: https://api.deepseek.com
     api-key: ${DEEPSEEK_API_KEY:}
     model: deepseek-chat
+    # AI 生成 SQL 专用的只读账号（scripts/create-ai-readonly-user.sh 创建）；密码为空时退回主数据源 + 只读事务
+    db:
+      username: ${WORKMIND_AI_DB_USERNAME:workmind_ai}
+      password: ${WORKMIND_AI_DB_PASSWORD:}
+      query-timeout-seconds: 10
+      max-rows: 200
 
   rabbitmq:
     host: localhost

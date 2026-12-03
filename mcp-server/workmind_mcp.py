@@ -444,11 +444,13 @@ async def ai_ask(
     question: Annotated[str, Field(min_length=1, max_length=1000, description="要问 WorkMind AI 的问题")],
     context: Annotated[str, Field(max_length=4000, description="可选：之前的对话，帮助理解指代")] = "",
 ) -> str:
-    """让 WorkMind 的 AI 路由回答问题：知识类查维修知识库，数据类由大模型生成 SQL 查库再解读（消耗 token；生成的 SQL 只靠提示词限制为 SELECT）。"""
+    """让 WorkMind 的 AI 路由回答问题：知识类查维修知识库，数据类由大模型生成 SQL、经后端安全检查后只读查库再解读（消耗 token）。"""
     data = await _call("POST", "/api/agent/query", form={"userId": _user_id(), "message": question,
                                                          "context": context}, timeout=_ai_timeout()) or {}
     reply = str(data.get("reply") or "")
     engine = data.get("engine")
+    if data.get("blocked"):  # backend SqlGuard refused the LLM's SQL; nothing was executed
+        raise WorkMindError(f"{reply}（SQL：{str(data.get('sql') or '')[:300]}）")
     if engine in ("sql", "advice") and not data.get("sql") and "查询失败" in reply:
         if _AUTH_FAIL.search(reply):
             raise WorkMindError(NO_KEY)
@@ -476,7 +478,9 @@ async def ai_chat(
 
 
 if _ai_enabled():
-    server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))(ai_ask)
+    # Backend now enforces read-only (SqlGuard + read-only transaction / read-only account), so ai_ask is a read;
+    # it still spends tokens, so Wise keeps it on "ask".
+    server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))(ai_ask)
     server.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))(ai_chat)
 
 if __name__ == "__main__":

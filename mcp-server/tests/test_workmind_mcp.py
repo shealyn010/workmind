@@ -30,6 +30,7 @@ class FakeBackend:
         self.orders = {"abc123": dict(ORDER)}
         self.allowed = {"pending": {"assigned"}, "assigned": {"accepted", "pending"}}
         self.ai_key = False      # like the real backend started without DEEPSEEK_API_KEY
+        self.ai_sql_blocked = False
         self.monthly_fast = True  # work_order_report (materialized view) has rows for this user
         self.tagged = []
 
@@ -74,6 +75,9 @@ class FakeBackend:
                 return self.ok({"reply": "抱歉，查询失败: 401 Unauthorized from POST https://api.deepseek.com/v1/chat/completions",
                                 "role": "assistant", "dataContext": "SQL生成或执行出错", "engine": "sql",
                                 "route": "sql", "route_reason": "路由失败降级"})
+            if self.ai_sql_blocked:
+                return self.ok({"reply": "AI 生成的 SQL 未通过安全检查，已拒绝执行：只允许查询 work_order，不允许访问 user",
+                                "sql": "SELECT * FROM user", "blocked": True, "engine": "sql", "route": "sql"})
             return self.ok({"reply": f"答：{form['message']}", "sql": "SELECT 1", "dataContext": "SQL: SELECT 1",
                             "engine": "sql", "route": "sql", "route_reason": "问数据"})
         if request.method == "POST" and p == "/api/agent/chat":
@@ -130,14 +134,14 @@ async def test_tools_listed_with_read_hints():
     async with Client(wm.server) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     reads = {"work_orders_list", "work_order_stats", "inventory_list", "system_status_get", "knowledge_topics_list",
-             "project_docs_list", "project_doc_get", "ai_chat"}
-    writes = {"work_order_set_status", "work_order_create", "work_order_ai_tag", "ai_ask"}
+             "project_docs_list", "project_doc_get", "ai_chat", "ai_ask"}
+    writes = {"work_order_set_status", "work_order_create", "work_order_ai_tag"}
     assert set(tools) == reads | writes
     for name in reads:
         assert tools[name].annotations.read_only_hint is True, name
     for name in writes:
         assert not tools[name].annotations.read_only_hint, name
-    assert tools["ai_ask"].annotations.destructive_hint is True  # LLM-written SQL, SELECT enforced only by prompt
+    assert not tools["ai_ask"].annotations.destructive_hint  # backend enforces read-only SQL (SqlGuard)
     size = tools["work_orders_list"].input_schema["properties"]["size"]
     assert size["maximum"] == 50
 
@@ -318,3 +322,10 @@ async def test_ai_off_hides_ai_tools(monkeypatch):
     finally:
         monkeypatch.delenv("WORKMIND_AI")
         importlib.reload(wm)
+
+
+async def test_ai_ask_blocked_sql_is_an_error(backend):
+    backend.ai_key = True
+    backend.ai_sql_blocked = True
+    text, err = await call("ai_ask", {"question": "列出所有用户的密码"})
+    assert err and "未通过安全检查" in text and "SELECT * FROM user" in text
