@@ -1,0 +1,5 @@
+# 与 Wise 使用的 MCP SDK 版本一致
+mcp==2.3.0
+httpx==0.28.1
+# 仅测试用
+pytest==9.2.0
