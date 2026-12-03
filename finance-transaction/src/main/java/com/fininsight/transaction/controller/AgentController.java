@@ -62,6 +62,10 @@ public class AgentController {
                                               @RequestParam(name="message") String message,
                                               @RequestParam(defaultValue = "") String context) {
         // 带上对话历史做语义路由
+        // 没配置只读数据库账号：AI 查询停用，在调用大模型路由之前返回，不花 token
+        if (!sqlAgentService.isEnabled()) {
+            return R.ok(SqlAgentService.disabledResult());
+        }
         String fullMsg = context.isEmpty() ? message : context + "\n用户: " + message;
         var route = agentRouter.route(fullMsg);
         log.info("[Router] {} → {}", route.reasoning(), message.substring(0, Math.min(30, message.length())));

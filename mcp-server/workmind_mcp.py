@@ -444,11 +444,15 @@ async def ai_ask(
     question: Annotated[str, Field(min_length=1, max_length=1000, description="要问 WorkMind AI 的问题")],
     context: Annotated[str, Field(max_length=4000, description="可选：之前的对话，帮助理解指代")] = "",
 ) -> str:
-    """让 WorkMind 的 AI 路由回答问题：知识类查维修知识库，数据类由大模型生成 SQL、经后端安全检查后只读查库再解读（消耗 token）。"""
+    """让 WorkMind 的 AI 路由回答问题：知识类查维修知识库，数据类由大模型生成 SQL、经后端安全检查后用专用只读账号查库再解读（消耗 token）。
+    后端没配置只读数据库账号（workmind_ai）时此工具直接报“AI 查询已停用”，不调用大模型。"""
     data = await _call("POST", "/api/agent/query", form={"userId": _user_id(), "message": question,
                                                          "context": context}, timeout=_ai_timeout()) or {}
     reply = str(data.get("reply") or "")
     engine = data.get("engine")
+    if data.get("disabled") or data.get("dbError"):
+        # fail closed: no read-only DB account configured, or it can't connect -> backend refuses, no fallback
+        raise WorkMindError(reply or "WorkMind AI 查询不可用（后端没有给出原因）")
     if data.get("blocked"):  # backend SqlGuard refused the LLM's SQL; nothing was executed
         raise WorkMindError(f"{reply}（SQL：{str(data.get('sql') or '')[:300]}）")
     if engine in ("sql", "advice") and not data.get("sql") and "查询失败" in reply:

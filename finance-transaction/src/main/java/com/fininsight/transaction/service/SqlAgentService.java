@@ -3,6 +3,7 @@ package com.fininsight.transaction.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -32,8 +33,27 @@ public class SqlAgentService {
         this.webClient = webClient;
     }
 
+    /** 是否可以执行 AI 生成的 SQL（已配置只读账号）。 */
+    public boolean isEnabled() {
+        return sqlExecutor.isEnabled();
+    }
+
+    /** 没配置只读账号时的回复：在调用大模型之前返回，不花 token。disabled=true 供调用方识别。 */
+    public static Map<String, Object> disabledResult() {
+        Map<String, Object> result = new HashMap<>();
+        result.put("reply", ReadOnlySqlExecutor.DISABLED_MESSAGE);
+        result.put("role", "assistant");
+        result.put("dataContext", "AI查询已停用");
+        result.put("engine", "disabled");
+        result.put("disabled", true);
+        return result;
+    }
+
     @SuppressWarnings("unchecked")
     public Map<String, Object> query(Long userId, String question) {
+        if (!sqlExecutor.isEnabled()) {
+            return disabledResult();
+        }
         try {
             // 1. LLM生成SQL
             String sqlPrompt = String.format("""
@@ -64,6 +84,8 @@ public class SqlAgentService {
                 results = sqlExecutor.run(userId, sql);
             } catch (SqlGuard.Rejected blocked) {
                 return blocked(sql, blocked);
+            } catch (CannotGetJdbcConnectionException dbDown) {
+                return dbError(sql, dbDown);  // 只读账号连不上：不让大模型"修 SQL"白花 token，也不退回主数据源
             } catch (Exception sqlEx) {
                 log.warn("[SQL-Agent] SQL执行失败, 让LLM修复: {}", sqlEx.getMessage());
                 String fixPrompt = String.format("SQL报错: %s\n请修复以下SQL(只返回修复后的SQL):\n%s",
@@ -79,6 +101,8 @@ public class SqlAgentService {
                     results = sqlExecutor.run(userId, sql);
                 } catch (SqlGuard.Rejected blocked) {
                     return blocked(sql, blocked);
+                } catch (CannotGetJdbcConnectionException dbDown) {
+                    return dbError(sql, dbDown);
                 }
             }
 
@@ -125,6 +149,19 @@ public class SqlAgentService {
         result.put("dataContext", "SQL被安全检查拦截");
         result.put("sql", sql);
         result.put("blocked", true);
+        return result;
+    }
+
+    /** 只读账号配置了但连不上（密码错、账号不存在、MySQL 没开）：报错，不退回主数据源。dbError=true 供调用方识别。 */
+    private Map<String, Object> dbError(String sql, CannotGetJdbcConnectionException e) {
+        String cause = e.getMostSpecificCause().getMessage();
+        log.error("[SQL-Agent] AI只读账号连接失败: {}", cause);
+        Map<String, Object> result = new HashMap<>();
+        result.put("reply", "AI 查询的只读数据库账号连接失败（检查 WORKMIND_AI_DB_PASSWORD 和 workmind_ai 账号）：" + cause);
+        result.put("role", "assistant");
+        result.put("dataContext", "只读账号连接失败");
+        result.put("sql", sql);
+        result.put("dbError", true);
         return result;
     }
 }

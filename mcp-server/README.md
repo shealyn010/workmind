@@ -17,7 +17,7 @@
 | `work_order_set_status(order_id, status)` | 写 | ask | 改工单状态；非法流转由后端状态机拒绝，错误原样返回 |
 | `work_order_create(customer, total_revenue, ...)` | 写 | ask | 新建工单，初始 `pending`，成本/利润由后端计算；`order_time` 默认现在 |
 | `work_order_ai_tag(order_id)` | 写 | ask | 按利润率打标签写回 `ai_category`（规则计算，不消耗 token） |
-| `ai_ask(question, context?)` | 读 | ask | AI 路由问答：知识类查知识库，数据类由大模型写 SQL、经后端安全检查后只读查库再解读（**消耗 token**） |
+| `ai_ask(question, context?)` | 读 | ask | AI 路由问答：知识类查知识库，数据类由大模型写 SQL、经后端安全检查后用专用只读账号查库再解读（**消耗 token**；**需要先配置只读账号**，见下文） |
 | `ai_chat(message)` | 读 | ask | 助手“小福”基于工单汇总回答（只读数据库，**消耗 token**） |
 
 - 服务类型：`安装` `维修` `巡检` `保养` `定制`
@@ -31,11 +31,13 @@
 - 没有 key 时，`ai_ask` 返回“WorkMind 的 AI 功能没配置 key（或 key 无效）”，`ai_chat` 返回“对话失败…最常见的是没配置 key”
   （后端把原因吞掉了，所以只能这样提示）。
 - 设 `WORKMIND_AI=off` 时这两个工具不注册，助手根本看不到。`work_order_ai_tag` 是规则计算、不调用大模型，始终可用。
+- 后端没配置只读数据库账号时，`ai_ask` 直接返回“AI 查询已停用：还没有配置只读数据库账号，请先运行 scripts/create-ai-readonly-user.sh”，
+  不调用大模型、不花 token；账号配了但连不上（密码错、MySQL 没开）时返回“AI 查询的只读数据库账号连接失败…”，不会退回主账号。
 - 被后端安全检查拦下的 SQL 不会执行，`ai_ask` 返回“AI 生成的 SQL 未通过安全检查，已拒绝执行：原因（SQL：…）”。
 
 ### AI 生成 SQL 的安全措施（后端，`SqlGuard` + `ReadOnlySqlExecutor`）
 
-`ai_ask` 的数据类问题由大模型写 SQL，后端执行前后有四层：
+`ai_ask` 的数据类问题由大模型写 SQL，后端只用专用只读账号执行（**没配置就停用，绝不退回主数据源**），执行前后另有四层：
 
 1. **语句检查**（JSqlParser，解析失败一律拒绝）：只允许一条普通 SELECT（可带非递归 CTE）；拒绝写语句/DDL/多语句、
    `WITH … DELETE/UPDATE`、`SELECT … INTO`（OUTFILE/DUMPFILE/变量）、`FOR UPDATE`/`LOCK IN SHARE MODE`、
@@ -46,7 +48,7 @@
    一个“看起来是 SELECT、实际会写表”的存储函数调用被 MySQL 以 READ ONLY 拒绝）。
 4. **资源上限**：查询超时 10 秒、最多返回 200 行（`fininsight.ai.db.query-timeout-seconds` / `max-rows`）。
 
-**可选：专用只读账号**（推荐）。在虚拟机上运行一次：
+**必需：专用只读账号**（不配置时 `ai_ask` 停用，其他工具不受影响）。在虚拟机上运行一次：
 
 ```bash
 ~/projects/finance-java/scripts/create-ai-readonly-user.sh
@@ -57,8 +59,9 @@
 `~/.config/workmind/ai-db.env`（权限 600）。之后在启动后端的命令前加一行 `set -a; . ~/.config/workmind/ai-db.env; set +a`
 （例如加在 `~/start-finance.sh` 的 `nohup mvn spring-boot:run` 之前），重启后端；日志出现
 `[AI-SQL] AI 生成的 SQL 使用专用只读账号 workmind_ai` 即生效。可重复运行（会问是否重置密码，并重新授权）。
-不配置时后端照常启动，AI 的 SQL 走主数据源 + 上面四层。专用账号再多挡一层：即使前面都失效，这个账号也写不了、
-读不到 `work_order` 以外的表。
+不配置时后端照常启动、其他功能照常，日志里有一行 `[AI-SQL] 未配置 WORKMIND_AI_DB_PASSWORD：AI 生成 SQL 的查询…已停用`，
+`ai_ask`（以及前端的智能问数）返回上面的“已停用”提示。专用账号是第 5 层：即使前四层都失效，这个账号也写不了、
+读不到 `work_order` 以外的表。账号配了但连接失败时只报错，不会改用主账号。
 
 ### 数据规模（210 万条工单）
 

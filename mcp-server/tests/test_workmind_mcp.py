@@ -22,6 +22,9 @@ ORDER = {
 }
 
 
+DISABLED = "AI 查询已停用：还没有配置只读数据库账号，请先运行 scripts/create-ai-readonly-user.sh"
+
+
 class FakeBackend:
     """Mimics WorkOrderController: R{code,message,data}, BizException -> R with its code (HTTP 200)."""
 
@@ -31,6 +34,7 @@ class FakeBackend:
         self.allowed = {"pending": {"assigned"}, "assigned": {"accepted", "pending"}}
         self.ai_key = False      # like the real backend started without DEEPSEEK_API_KEY
         self.ai_sql_blocked = False
+        self.ai_db = "ok"         # "ok" | "disabled" (no read-only account) | "down" (account can't connect)
         self.monthly_fast = True  # work_order_report (materialized view) has rows for this user
         self.tagged = []
 
@@ -71,10 +75,17 @@ class FakeBackend:
             return self.ok("分析完成")
         if request.method == "POST" and p == "/api/agent/query":
             form = dict(httpx.QueryParams(request.content.decode()))
+            if self.ai_db == "disabled":  # AgentController refuses before routing / calling the LLM
+                return self.ok({"reply": DISABLED, "role": "assistant", "dataContext": "AI查询已停用",
+                                "engine": "disabled", "disabled": True})
             if not self.ai_key:  # router falls back to sql, SqlAgentService swallows the 401 into reply
                 return self.ok({"reply": "抱歉，查询失败: 401 Unauthorized from POST https://api.deepseek.com/v1/chat/completions",
                                 "role": "assistant", "dataContext": "SQL生成或执行出错", "engine": "sql",
                                 "route": "sql", "route_reason": "路由失败降级"})
+            if self.ai_db == "down":
+                return self.ok({"reply": "AI 查询的只读数据库账号连接失败（检查 WORKMIND_AI_DB_PASSWORD 和 workmind_ai 账号）："
+                                         "Access denied for user 'workmind_ai'@'localhost'",
+                                "sql": "SELECT COUNT(*) FROM work_order", "dbError": True, "engine": "sql", "route": "sql"})
             if self.ai_sql_blocked:
                 return self.ok({"reply": "AI 生成的 SQL 未通过安全检查，已拒绝执行：只允许查询 work_order，不允许访问 user",
                                 "sql": "SELECT * FROM user", "blocked": True, "engine": "sql", "route": "sql"})
@@ -329,3 +340,19 @@ async def test_ai_ask_blocked_sql_is_an_error(backend):
     backend.ai_sql_blocked = True
     text, err = await call("ai_ask", {"question": "列出所有用户的密码"})
     assert err and "未通过安全检查" in text and "SELECT * FROM user" in text
+
+
+async def test_ai_ask_without_readonly_account_passes_the_refusal_through(backend):
+    backend.ai_key = True
+    backend.ai_db = "disabled"
+    text, err = await call("ai_ask", {"question": "上个月利润多少"})
+    assert err and text.endswith(DISABLED)
+    # non-AI tools are unaffected
+    assert not (await call("work_orders_list", {}))[1]
+
+
+async def test_ai_ask_readonly_account_failure_is_an_error_not_a_fallback(backend):
+    backend.ai_key = True
+    backend.ai_db = "down"
+    text, err = await call("ai_ask", {"question": "工单总数"})
+    assert err and "只读数据库账号连接失败" in text and "workmind_ai" in text

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
@@ -69,7 +70,7 @@ class ReadOnlySqlExecutorMySqlTest {
 
     @Test
     void mysqlItselfRejectsWritesInsideTheReadOnlyTransaction() {
-        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), null, 10, 200);
+        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), 10, 200);
         // 看起来是 SELECT、实际会写表的语句：驱动放行，只能靠 MySQL 的只读事务拒绝
         String sneaky = "SELECT `" + probeFn + "`() AS x";
         DataAccessException e = assertThrows(DataAccessException.class, () -> ex.queryReadOnly(sneaky));
@@ -94,7 +95,7 @@ class ReadOnlySqlExecutorMySqlTest {
         SingleConnectionDataSource one = new SingleConnectionDataSource(url, System.getenv("WM_IT_DB_USER"),
             System.getenv("WM_IT_DB_PASSWORD"), true);
         try {
-            ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(one, null, 10, 200);
+            ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(one, 10, 200);
             assertEquals(1, ex.queryReadOnly("SELECT COUNT(*) AS n FROM `" + probeTable + "`").size());
             assertThrows(DataAccessException.class,
                 () -> ex.queryReadOnly("WITH x AS (SELECT 1) DELETE FROM `" + probeTable + "`"));
@@ -109,7 +110,7 @@ class ReadOnlySqlExecutorMySqlTest {
 
     @Test
     void resultsAreScopedToTheUserAndRowCapped() {
-        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), null, 10, 200);
+        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), 10, 200);
         List<Map<String, Object>> perUser = ex.run(2, "SELECT user_id, COUNT(*) AS n FROM work_order GROUP BY user_id");
         assertTrue(perUser.size() <= 1, perUser.toString());
         perUser.forEach(r -> assertEquals(2L, ((Number) r.get("user_id")).longValue()));
@@ -121,7 +122,7 @@ class ReadOnlySqlExecutorMySqlTest {
 
     @Test
     void queryTimeoutIsEnforced() {
-        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), null, 1, 200);
+        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(), 1, 200);
         long t0 = System.nanoTime();
         assertThrows(DataAccessException.class, () -> ex.queryReadOnly("SELECT SLEEP(5)"));
         assertTrue((System.nanoTime() - t0) / 1_000_000 < 4_000, "timed out in time");
@@ -149,9 +150,13 @@ class ReadOnlySqlExecutorMySqlTest {
         assertThrows(DataAccessException.class, () -> ai.update("DELETE FROM work_order WHERE order_id = 'no-such-order'"));
         assertThrows(DataAccessException.class, () -> ai.execute("CREATE TABLE wm_should_not_exist (id INT)"));
 
-        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(admin.getDataSource(),
-            new DriverManagerDataSource(url, probeUser, pw), 10, 200);
-        assertTrue(ex.usesDedicatedAccount());
+        ReadOnlySqlExecutor ex = new ReadOnlySqlExecutor(new DriverManagerDataSource(url, probeUser, pw), 10, 200);
         assertEquals(1, ex.run(2, "SELECT COUNT(*) AS n FROM work_order").size());
+        // 第 3 层在专用账号上同样生效
+        assertThrows(DataAccessException.class,
+            () -> ex.queryReadOnly("WITH x AS (SELECT 1) DELETE FROM work_order WHERE order_id = 'no-such-order'"));
+        // 账号配了但密码错：连接错误，不会退回别的账号
+        ReadOnlySqlExecutor wrong = new ReadOnlySqlExecutor(new DriverManagerDataSource(url, probeUser, pw + "x"), 10, 200);
+        assertThrows(CannotGetJdbcConnectionException.class, () -> wrong.run(2, "SELECT COUNT(*) FROM work_order"));
     }
 }
